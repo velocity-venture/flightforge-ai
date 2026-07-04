@@ -1,0 +1,6 @@
+{
+  "name": "flightforge-workers",
+  "private": true,
+  "type": "module",
+  "description": "Scopes the Cloudflare Worker source and its node:test suite to ES modules; the Next.js root stays CommonJS."
+}
