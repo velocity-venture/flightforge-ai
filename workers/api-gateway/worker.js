@@ -1,20 +1,46 @@
 /**
  * FlightForge.ai API Gateway — Cloudflare Worker
- * Handles: Gemini AI (chat/voice/stream), Stripe commerce, PDF proxy, health
- * 
- * v1.2.0-brain — Fixed Gemini model (gemini-2.0-flash replaces deprecated gemini-2.0-flash-exp)
+ * Handles: AI chat via provider router, Stripe commerce, PDF proxy, health.
+ *
+ * v2.0.0-router — Gemini removed as the hard-coded runtime provider. Chat now
+ * goes through a provider router (OpenAI / Anthropic / Groq / Workers AI, see
+ * providers/router.js). Legacy /api/gemini/* routes remain as deprecated
+ * aliases for cached frontend builds; /api/ai/* is the supported surface.
  */
 
-// ─── Configuration ───────────────────────────────────────────────────────────
+import { chatWithFailover, resolveAdapters } from './providers/router.js';
 
-const GEMINI_MODEL = 'gemini-2.0-flash';
-const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta';
+// ─── CORS ────────────────────────────────────────────────────────────────────
+// Restricted to approved FlightForge origins. No wildcard: the previous `*`
+// made the live AI key an open free-compute endpoint for any site.
 
-const CORS_HEADERS = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type, Authorization',
-};
+const DEFAULT_ALLOWED_ORIGINS = [
+  'https://flightforge.ai',
+  'https://www.flightforge.ai',
+  'https://staging.flightforge.ai',
+];
+
+function allowedOrigins(env) {
+  const extra = (env.FLIGHTFORGE_ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const dev = env.ENVIRONMENT === 'development'
+    ? ['http://localhost:3000', 'http://127.0.0.1:3000']
+    : [];
+  return [...DEFAULT_ALLOWED_ORIGINS, ...extra, ...dev];
+}
+
+function corsHeadersFor(request, env) {
+  const origin = request.headers.get('Origin');
+  if (!origin || !allowedOrigins(env).includes(origin)) return {};
+  return {
+    'Access-Control-Allow-Origin': origin,
+    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type',
+    'Vary': 'Origin',
+  };
+}
 
 // ─── Persona Definitions ─────────────────────────────────────────────────────
 
@@ -53,7 +79,7 @@ CRITICAL CITATION GATE BEHAVIOR:
 
 MISCONCEPTIONS TO ROTATE THROUGH:
 - "Humid air is more dense than dry air" (wrong — water vapor is lighter than N2/O2)
-- "Lift is created by the shape of the wing only" (wrong — angle of attack is primary)  
+- "Lift is created by the shape of the wing only" (wrong — angle of attack is primary)
 - "You can fly in Class B airspace as long as you have a transponder" (wrong — need explicit ATC clearance)
 - "Carburetor ice only happens in cold weather" (wrong — most common 50-70°F with high humidity)
 - "P-factor means the propeller pulls the plane left" (partially wrong — it's the descending blade producing more thrust)
@@ -63,6 +89,9 @@ Your tone is: enthusiastic, slightly cocky, but ultimately teachable when shown 
 };
 
 // ─── Citation Gate Validation ────────────────────────────────────────────────
+// This is a regex FORMAT check (does the message contain a specific FAA-style
+// reference), not verification against FAA source content. Marketing copy must
+// describe it accordingly.
 
 function validateCitation(text) {
   const citationPatterns = [
@@ -103,10 +132,11 @@ function validateCitation(text) {
 }
 
 // ─── Mastery Detection ───────────────────────────────────────────────────────
+// Regex heuristic over the model's reply. Not a certification of anything.
 
 function detectMastery(responseText, citationResult) {
   if (!citationResult.hasCitation) return false;
-  
+
   const masteryIndicators = [
     /you'?re right/i,
     /I had it (?:wrong|backwards|mixed up)/i,
@@ -121,169 +151,145 @@ function detectMastery(responseText, citationResult) {
   return masteryIndicators.some(p => p.test(responseText));
 }
 
-// ─── Gemini API Helpers ──────────────────────────────────────────────────────
+// ─── Prompt Assembly (provider-neutral) ──────────────────────────────────────
 
-async function callGemini(apiKey, persona, message, citationContext) {
+function buildSystemPrompt(persona, citationResult) {
   const personaDef = PERSONAS[persona] || PERSONAS.jordan;
-  
-  let systemInstruction = personaDef.systemPrompt;
-  if (citationContext) {
-    systemInstruction += `\n\nCITATION CONTEXT: The user's message ${citationContext.hasCitation ? 'CONTAINS' : 'DOES NOT CONTAIN'} FAA citations. ${citationContext.hasCitation ? `Found: ${citationContext.citations.map(c => c.fullMatch).join(', ')}` : 'Respond accordingly — push back if they claim facts without citing sources.'}`;
+  let system = personaDef.systemPrompt;
+  if (citationResult) {
+    system += `\n\nCITATION CONTEXT: The user's message ${citationResult.hasCitation ? 'CONTAINS' : 'DOES NOT CONTAIN'} FAA citations. ${citationResult.hasCitation ? `Found: ${citationResult.citations.map(c => c.fullMatch).join(', ')}` : 'Respond accordingly — push back if they claim facts without citing sources.'}`;
   }
-
-  const url = `${GEMINI_API_BASE}/models/${GEMINI_MODEL}:generateContent?key=${apiKey}`;
-  
-  const body = {
-    system_instruction: { parts: [{ text: systemInstruction }] },
-    contents: [{ role: 'user', parts: [{ text: message }] }],
-    generationConfig: {
-      temperature: 0.8,
-      topP: 0.95,
-      topK: 40,
-      maxOutputTokens: 1024,
-    },
-  };
-
-  const start = Date.now();
-  const resp = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  });
-
-  const latencyMs = Date.now() - start;
-
-  if (!resp.ok) {
-    const err = await resp.json().catch(() => ({ error: 'Unknown error' }));
-    throw new Error(`Gemini API error (${resp.status}): ${JSON.stringify(err)}`);
-  }
-
-  const data = await resp.json();
-  const responseText = data.candidates?.[0]?.content?.parts?.[0]?.text || '';
-
-  return { responseText, latencyMs };
+  return system;
 }
 
-async function processVoice(apiKey, audioBase64, persona) {
-  // For voice, we use the same model but with audio input
-  const personaDef = PERSONAS[persona] || PERSONAS.jordan;
-  const url = `${GEMINI_API_BASE}/models/${GEMINI_MODEL}:generateContent?key=${apiKey}`;
+const HISTORY_MAX_TURNS = 20;
+const HISTORY_MAX_CHARS = 4000;
 
-  const body = {
-    system_instruction: { parts: [{ text: personaDef.systemPrompt }] },
-    contents: [{
-      role: 'user',
-      parts: [{
-        inlineData: {
-          mimeType: 'audio/webm',
-          data: audioBase64,
-        },
-      }],
-    }],
-    generationConfig: {
-      temperature: 0.8,
-      maxOutputTokens: 1024,
-    },
-  };
-
-  const start = Date.now();
-  const resp = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  });
-  const latencyMs = Date.now() - start;
-
-  if (!resp.ok) {
-    const err = await resp.json().catch(() => ({ error: 'Unknown' }));
-    throw new Error(`Gemini voice error (${resp.status}): ${JSON.stringify(err)}`);
-  }
-
-  const data = await resp.json();
-  const responseText = data.candidates?.[0]?.content?.parts?.[0]?.text || '';
-  return { responseText, latencyMs };
+function sanitizeHistory(sessionHistory) {
+  if (!Array.isArray(sessionHistory)) return [];
+  return sessionHistory
+    .filter((m) =>
+      m &&
+      (m.role === 'user' || m.role === 'assistant') &&
+      typeof m.content === 'string' &&
+      m.content.length > 0)
+    .slice(-HISTORY_MAX_TURNS)
+    .map((m) => ({ role: m.role, content: m.content.slice(0, HISTORY_MAX_CHARS) }));
 }
 
 // ─── Route Handlers ──────────────────────────────────────────────────────────
 
-async function handleHealth(env) {
+async function handleHealth(request, env, cors) {
+  const url = new URL(request.url);
+  const deep = url.searchParams.get('deep') === 'true';
+  const { primary, fallback, primaryName } = resolveAdapters(env);
+
+  // Truthfulness rule: keyConfigured only says a credential/binding exists.
+  // `verified` is null unless a deep check made a real provider request.
+  const ai = {
+    provider: primaryName,
+    model: primary ? primary.model : null,
+    keyConfigured: primary ? primary.isConfigured() : false,
+    verified: null,
+    fallback: fallback
+      ? { provider: fallback.name, model: fallback.model, keyConfigured: fallback.isConfigured() }
+      : null,
+  };
+  if (deep && primary && primary.isConfigured()) {
+    ai.verified = await primary.healthCheck();
+  }
+
   return jsonResponse({
-    status: 'ok',
+    status: 'ok', // liveness of this worker only; says nothing about upstreams
     timestamp: new Date().toISOString(),
-    version: env.APP_VERSION || '1.2.0-brain',
+    version: env.APP_VERSION || '2.0.0-router',
     services: {
-      stripe: !!env.STRIPE_SECRET_KEY,
-      gemini: !!env.GEMINI_API_KEY,
-      personas: Object.keys(PERSONAS),
+      ai,
+      stripe: { keyConfigured: !!env.STRIPE_SECRET_KEY, verified: null },
     },
     features: {
-      citationGate: true,
-      voiceStreaming: true,
-      masteryDetection: true,
+      citationGate: 'regex-format-check',
+      masteryDetection: 'regex-heuristic',
+      voice: 'not-implemented',
+      multiTurnChat: true,
     },
-  });
+    personas: Object.keys(PERSONAS),
+  }, 200, cors);
 }
 
-async function handleChat(request, env) {
-  const { message, persona = 'jordan', enforceGate = true } = await request.json();
-  
-  if (!message) {
-    return jsonResponse({ error: 'Message is required' }, 400);
+function providerErrorResponse(err, cors, extraHeaders = {}) {
+  if (err && err.isProviderError) {
+    // Full upstream detail goes to the server log only. Anonymous callers get
+    // a truthful status code and a generic message — never the vendor payload.
+    console.error('[ai-provider]', err.internal);
+    const headers = { ...extraHeaders };
+    if (err.retryAfter) headers['Retry-After'] = String(err.retryAfter);
+    return jsonResponse({ error: err.publicMessage }, err.status, cors, headers);
+  }
+  console.error('[ai-provider] unexpected:', err && err.message);
+  return jsonResponse(
+    { error: 'AI service is temporarily unavailable. Please try again shortly.' },
+    503, cors, extraHeaders,
+  );
+}
+
+async function handleChat(request, env, cors, extraHeaders = {}) {
+  let payload;
+  try {
+    payload = await request.json();
+  } catch {
+    return jsonResponse({ error: 'Invalid JSON body' }, 400, cors, extraHeaders);
+  }
+  const { message, persona = 'jordan', enforceGate = true, sessionHistory } = payload || {};
+
+  if (!message || typeof message !== 'string') {
+    return jsonResponse({ error: 'Message is required' }, 400, cors, extraHeaders);
   }
 
   const citationResult = enforceGate ? validateCitation(message) : null;
+  const system = buildSystemPrompt(persona, citationResult);
+  const messages = [...sanitizeHistory(sessionHistory), { role: 'user', content: message }];
 
   try {
-    const { responseText, latencyMs } = await callGemini(
-      env.GEMINI_API_KEY, persona, message, citationResult
-    );
+    const { adapter, responseText, latencyMs } = await chatWithFailover(env, {
+      system,
+      messages,
+      maxTokens: 1024,
+    });
 
     const suggestsMastery = citationResult ? detectMastery(responseText, citationResult) : false;
 
     return jsonResponse({
       response: responseText,
       persona,
+      provider: adapter.name,
+      model: adapter.model,
       citationAccepted: citationResult?.hasCitation || false,
       citationValidation: citationResult || null,
       suggestsMastery,
       latencyMs,
-    });
+    }, 200, cors, extraHeaders);
   } catch (err) {
-    return jsonResponse({ error: 'AI generation failed', details: err.message }, 500);
+    return providerErrorResponse(err, cors, extraHeaders);
   }
 }
 
-async function handleVoice(request, env) {
-  const { audioBase64, persona = 'jordan' } = await request.json();
-
-  if (!audioBase64) {
-    return jsonResponse({ error: 'audioBase64 is required' }, 400);
-  }
-
-  try {
-    const { responseText, latencyMs } = await processVoice(
-      env.GEMINI_API_KEY, audioBase64, persona
+async function handleVoice(request, env, cors, extraHeaders = {}) {
+  // Truthful capability reporting: none of the default adapters implement
+  // audio input, and no frontend voice UI exists. Do not fake support.
+  const { primary } = resolveAdapters(env);
+  if (!primary || !primary.supportsAudioInput) {
+    return jsonResponse(
+      { error: 'Voice input is not supported by the configured AI provider.' },
+      501, cors, extraHeaders,
     );
-
-    const citationResult = validateCitation(responseText);
-    const suggestsMastery = detectMastery(responseText, citationResult);
-
-    return jsonResponse({
-      response: responseText,
-      transcription: '[Voice input processed]',
-      persona,
-      citationValidation: citationResult,
-      suggestsMastery,
-      latencyMs,
-    });
-  } catch (err) {
-    return jsonResponse({ error: 'Voice processing failed', details: err.message }, 500);
   }
+  return jsonResponse({ error: 'Voice input is not implemented.' }, 501, cors, extraHeaders);
 }
 
-async function handleCreateCheckout(request, env) {
+async function handleCreateCheckout(request, env, cors) {
   if (!env.STRIPE_SECRET_KEY) {
-    return jsonResponse({ error: 'Stripe not configured' }, 500);
+    return jsonResponse({ error: 'Stripe not configured' }, 500, cors);
   }
 
   try {
@@ -304,20 +310,20 @@ async function handleCreateCheckout(request, env) {
 
     const session = await resp.json();
     if (session.error) {
-      return jsonResponse({ error: session.error.message }, 400);
+      return jsonResponse({ error: session.error.message }, 400, cors);
     }
-    return jsonResponse({ url: session.url, sessionId: session.id });
+    return jsonResponse({ url: session.url, sessionId: session.id }, 200, cors);
   } catch (err) {
-    return jsonResponse({ error: 'Checkout creation failed', details: err.message }, 500);
+    return jsonResponse({ error: 'Checkout creation failed', details: err.message }, 500, cors);
   }
 }
 
-async function handleVerifySession(request, env) {
+async function handleVerifySession(request, env, cors) {
   const url = new URL(request.url);
   const sessionId = url.searchParams.get('session_id');
 
   if (!sessionId) {
-    return jsonResponse({ valid: false, error: 'No session_id provided' }, 400);
+    return jsonResponse({ valid: false, error: 'No session_id provided' }, 400, cors);
   }
 
   try {
@@ -329,44 +335,52 @@ async function handleVerifySession(request, env) {
       valid: session.payment_status === 'paid',
       customerEmail: session.customer_details?.email,
       status: session.status,
-    });
+    }, 200, cors);
   } catch (err) {
-    return jsonResponse({ valid: false, error: err.message });
+    return jsonResponse({ valid: false, error: err.message }, 200, cors);
   }
 }
 
-async function handlePdfProxy(request) {
+async function handlePdfProxy(request, cors) {
   const url = new URL(request.url);
   const pdfUrl = url.searchParams.get('url');
 
   if (!pdfUrl || !pdfUrl.includes('faa.gov')) {
-    return jsonResponse({ error: 'Only FAA PDF URLs are allowed' }, 400);
+    return jsonResponse({ error: 'Only FAA PDF URLs are allowed' }, 400, cors);
   }
 
   try {
     const resp = await fetch(pdfUrl);
     return new Response(resp.body, {
       headers: {
-        ...CORS_HEADERS,
+        ...cors,
         'Content-Type': 'application/pdf',
         'Cache-Control': 'public, max-age=86400',
       },
     });
   } catch (err) {
-    return jsonResponse({ error: 'PDF fetch failed' }, 502);
+    return jsonResponse({ error: 'PDF fetch failed' }, 502, cors);
   }
 }
 
 // ─── Utilities ───────────────────────────────────────────────────────────────
 
-function jsonResponse(data, status = 200) {
+function jsonResponse(data, status = 200, cors = {}, extraHeaders = {}) {
   return new Response(JSON.stringify(data), {
     status,
     headers: {
       'Content-Type': 'application/json',
-      ...CORS_HEADERS,
+      ...cors,
+      ...extraHeaders,
     },
   });
+}
+
+// Deprecated-alias headers: cached static frontend builds may still call the
+// old /api/gemini/* paths; those keep working through the router while
+// signaling the supported path.
+function deprecationHeaders(successorPath) {
+  return { 'Deprecation': 'true', 'X-Deprecated-Use': successorPath };
 }
 
 // ─── Main Router ─────────────────────────────────────────────────────────────
@@ -375,44 +389,58 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     const path = url.pathname;
+    const cors = corsHeadersFor(request, env);
 
-    // CORS preflight
+    // CORS preflight (only approved origins receive CORS headers)
     if (request.method === 'OPTIONS') {
-      return new Response(null, { headers: CORS_HEADERS });
+      return new Response(null, { headers: cors });
     }
 
     try {
-      // Route matching
       if (path === '/api/health' && request.method === 'GET') {
-        return handleHealth(env);
-      }
-      if (path === '/api/gemini/chat' && request.method === 'POST') {
-        return handleChat(request, env);
-      }
-      if (path === '/api/gemini/voice' && request.method === 'POST') {
-        return handleVoice(request, env);
-      }
-      if (path === '/api/gemini/stream') {
-        // WebSocket upgrade for real-time voice
-        return jsonResponse({ error: 'WebSocket streaming — connect via wss://' }, 426);
-      }
-      if (path === '/api/create-checkout' && request.method === 'POST') {
-        return handleCreateCheckout(request, env);
-      }
-      if (path === '/api/verify-session' && request.method === 'GET') {
-        return handleVerifySession(request, env);
-      }
-      if (path === '/api/pdf-proxy' && request.method === 'GET') {
-        return handlePdfProxy(request);
-      }
-      if (path === '/api/webhook' && request.method === 'POST') {
-        // Stripe webhook — acknowledge for now
-        return jsonResponse({ received: true });
+        return handleHealth(request, env, cors);
       }
 
-      return jsonResponse({ error: 'Not found', path }, 404);
+      // Supported AI surface (provider-neutral)
+      if (path === '/api/ai/chat' && request.method === 'POST') {
+        return handleChat(request, env, cors);
+      }
+      if (path === '/api/ai/voice' && request.method === 'POST') {
+        return handleVoice(request, env, cors);
+      }
+
+      // Deprecated aliases for cached frontend builds
+      if (path === '/api/gemini/chat' && request.method === 'POST') {
+        return handleChat(request, env, cors, deprecationHeaders('/api/ai/chat'));
+      }
+      if (path === '/api/gemini/voice' && request.method === 'POST') {
+        return handleVoice(request, env, cors, deprecationHeaders('/api/ai/voice'));
+      }
+      if (path === '/api/gemini/stream') {
+        return jsonResponse({ error: 'This endpoint has been removed.' }, 410, cors);
+      }
+
+      if (path === '/api/create-checkout' && request.method === 'POST') {
+        return handleCreateCheckout(request, env, cors);
+      }
+      if (path === '/api/verify-session' && request.method === 'GET') {
+        return handleVerifySession(request, env, cors);
+      }
+      if (path === '/api/pdf-proxy' && request.method === 'GET') {
+        return handlePdfProxy(request, cors);
+      }
+      if (path === '/api/webhook' && request.method === 'POST') {
+        // Stripe webhook — still a stub. Signature verification and
+        // fulfillment are specified in the entitlement spec and gated on the
+        // G3 entitlement build approval; this migration does not touch it.
+        return jsonResponse({ received: true }, 200, cors);
+      }
+
+      return jsonResponse({ error: 'Not found', path }, 404, cors);
     } catch (err) {
-      return jsonResponse({ error: 'Internal server error', message: err.message }, 500);
+      // Never leak internal error details to anonymous callers.
+      console.error('[worker] unhandled:', err && err.message);
+      return jsonResponse({ error: 'Internal server error' }, 500, cors);
     }
   },
 };

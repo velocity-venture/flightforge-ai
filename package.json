@@ -8,6 +8,7 @@
     "start": "next start",
     "lint": "next lint",
     "typecheck": "tsc --noEmit",
+    "test:worker": "node --test \"workers/api-gateway/test/*.test.js\"",
     "deploy": "next build && npx wrangler pages deploy out --project-name flightforge --branch main",
     "deploy:preview": "next build && npx wrangler pages deploy out --project-name flightforge --branch preview"
   },

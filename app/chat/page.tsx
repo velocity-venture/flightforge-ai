@@ -103,7 +103,7 @@ function ChatPageInner() {
     setLoading(true);
 
     try {
-      const res = await fetch(`${API_BASE_URL}/api/gemini/chat`, {
+      const res = await fetch(`${API_BASE_URL}/api/ai/chat`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({

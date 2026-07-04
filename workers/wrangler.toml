@@ -1,5 +1,5 @@
 # FlightForge.ai Cloudflare Workers Configuration
-# Unified API Gateway - handles PDF Proxy, Stripe, and Gemini AI
+# Unified API Gateway - handles PDF Proxy, Stripe, and AI chat (provider router)
 name = "flightforge-api"
 main = "api-gateway/worker.js"
 compatibility_date = "2024-01-01"
@@ -12,11 +12,26 @@ routes = [
 [vars]
 ENVIRONMENT = "production"
 APP_NAME = "FlightForge.ai"
-APP_VERSION = "1.2.0-brain"
+APP_VERSION = "2.0.0-router"
 
-# Secrets (set via CLI):
+# AI provider routing (see api-gateway/providers/router.js)
+FLIGHTFORGE_AI_PROVIDER = "openai"
+FLIGHTFORGE_AI_MODEL = "gpt-5.4-mini"
+FLIGHTFORGE_AI_FALLBACK_PROVIDER = "anthropic"
+FLIGHTFORGE_AI_FALLBACK_MODEL = "claude-haiku-4-5"
+
+# Gemini is retired. The deprecated legacy adapter stays disabled unless the
+# operator explicitly sets FLIGHTFORGE_ENABLE_LEGACY_GEMINI = "true".
+
+# Secrets (names only — values are set by the operator via CLI, never by agents):
 # wrangler secret put STRIPE_SECRET_KEY --config workers/wrangler.toml
-# wrangler secret put GEMINI_API_KEY --config workers/wrangler.toml
+# wrangler secret put OPENAI_API_KEY --config workers/wrangler.toml
+# wrangler secret put ANTHROPIC_API_KEY --config workers/wrangler.toml
+# wrangler secret put GROQ_API_KEY --config workers/wrangler.toml
+#
+# Workers AI needs a binding instead of a key. Enable if routing to workers-ai:
+# [ai]
+# binding = "AI"
 
 [env.development]
 name = "flightforge-api-dev"
